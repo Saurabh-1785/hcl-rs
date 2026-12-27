@@ -114,6 +114,21 @@ fn eval_string_equality_uses_nfc() {
 }
 
 #[test]
+fn eval_large_number_comparisons() {
+    let parse = |input: &str| input.parse::<Expression>().unwrap();
+
+    assert_eval(
+        parse("18446744073709551615 == 18446744073709551616"),
+        Value::from(false),
+    );
+    assert_eval(
+        parse("18446744073709551615 < 18446744073709551616"),
+        Value::from(true),
+    );
+    assert_eval(parse("1 == 1.0"), Value::from(true));
+}
+
+#[test]
 fn eval_conditional() {
     assert_eval(Conditional::new(true, "yes", "no"), Value::from("yes"));
     assert_eval(Conditional::new(false, "yes", "no"), Value::from("no"));

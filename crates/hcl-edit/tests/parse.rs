@@ -203,6 +203,11 @@ fn redefined_object_keys() {
     );
 }
 
+#[test]
+fn distinct_large_integer_object_keys() {
+    assert!(parse_body("ident = { 18446744073709551615 = 1, 18446744073709551616 = 2 }").is_ok());
+}
+
 // Builds the expected error with `message` at `column` of `line`.
 fn expected_error(line: usize, column: usize, line_content: &str, message: &str) -> String {
     let s = " ".repeat(line.to_string().len());

@@ -38,13 +38,13 @@ enum N {
     Float(f64),
 }
 
+// Bounds for integral floats that can be converted to `i64` or `u64` without saturating.
+const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+const U64_MAX_EXCLUSIVE_F64: f64 = 18_446_744_073_709_551_616.0;
+
 impl N {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn from_finite_f64(value: f64) -> N {
-        // Bounds for integral floats that can be converted to `i64` or `u64` without saturating.
-        const I64_MIN: f64 = -9_223_372_036_854_775_808.0;
-        const U64_MAX_EXCLUSIVE: f64 = 18_446_744_073_709_551_616.0;
-
         debug_assert!(value.is_finite());
 
         #[cfg(feature = "std")]
@@ -55,9 +55,9 @@ impl N {
         #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
         let no_fraction = value - (value as i64 as f64) == 0.0;
 
-        if no_fraction && (I64_MIN..0.0).contains(&value) {
+        if no_fraction && (I64_MIN_F64..0.0).contains(&value) {
             N::NegInt(value as i64)
-        } else if no_fraction && (0.0..U64_MAX_EXCLUSIVE).contains(&value) {
+        } else if no_fraction && (0.0..U64_MAX_EXCLUSIVE_F64).contains(&value) {
             N::PosInt(value as u64)
         } else {
             N::Float(value)
@@ -111,13 +111,96 @@ impl N {
     }
 }
 
+fn float_as_exact_u64(value: f64) -> Option<u64> {
+    if value < 0.0 || value >= U64_MAX_EXCLUSIVE_F64 {
+        return None;
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let truncated = value as u64;
+
+    #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
+    if truncated as f64 == value {
+        Some(truncated)
+    } else {
+        None
+    }
+}
+
+fn float_as_exact_i64(value: f64) -> Option<i64> {
+    if !(I64_MIN_F64..0.0).contains(&value) {
+        return None;
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    let truncated = value as i64;
+
+    #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
+    if truncated as f64 == value {
+        Some(truncated)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::float_cmp)]
+fn cmp_pos_int_float(a: u64, b: f64) -> Ordering {
+    debug_assert!(b.is_finite());
+
+    if b < 0.0 {
+        Ordering::Greater
+    } else if b >= U64_MAX_EXCLUSIVE_F64 {
+        Ordering::Less
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let truncated = b as u64;
+
+        match a.cmp(&truncated) {
+            Ordering::Equal =>
+            {
+                #[allow(clippy::cast_precision_loss)]
+                if truncated as f64 == b {
+                    Ordering::Equal
+                } else {
+                    Ordering::Less
+                }
+            }
+            ordering => ordering,
+        }
+    }
+}
+
+#[allow(clippy::float_cmp)]
+fn cmp_neg_int_float(a: i64, b: f64) -> Ordering {
+    debug_assert!(a < 0);
+    debug_assert!(b.is_finite());
+
+    if b >= 0.0 {
+        Ordering::Less
+    } else if b < I64_MIN_F64 {
+        Ordering::Greater
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        let truncated = b as i64;
+
+        match a.cmp(&truncated) {
+            Ordering::Equal =>
+            {
+                #[allow(clippy::cast_precision_loss)]
+                if truncated as f64 == b {
+                    Ordering::Equal
+                } else {
+                    Ordering::Greater
+                }
+            }
+            ordering => ordering,
+        }
+    }
+}
+
 impl PartialEq for N {
     fn eq(&self, other: &Self) -> bool {
-        match coerce(*self, *other) {
-            CoerceResult::PosInt(a, b) => a == b,
-            CoerceResult::NegInt(a, b) => a == b,
-            CoerceResult::Float(a, b) => a == b,
-        }
+        self.partial_cmp(other) == Some(Ordering::Equal)
     }
 }
 
@@ -126,10 +209,17 @@ impl Eq for N {}
 
 impl PartialOrd for N {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        match coerce(*self, *other) {
-            CoerceResult::PosInt(a, b) => a.partial_cmp(&b),
-            CoerceResult::NegInt(a, b) => a.partial_cmp(&b),
-            CoerceResult::Float(a, b) => a.partial_cmp(&b),
+        match (*self, *other) {
+            (N::PosInt(a), N::PosInt(b)) => a.partial_cmp(&b),
+            (N::NegInt(a), N::NegInt(b)) => a.partial_cmp(&b),
+            (N::Float(a), N::Float(b)) => a.partial_cmp(&b),
+            (N::PosInt(a), N::Float(b)) => Some(cmp_pos_int_float(a, b)),
+            (N::Float(a), N::PosInt(b)) => Some(cmp_pos_int_float(b, a).reverse()),
+            (N::NegInt(a), N::Float(b)) => Some(cmp_neg_int_float(a, b)),
+            (N::Float(a), N::NegInt(b)) => Some(cmp_neg_int_float(b, a).reverse()),
+            // `NegInt` values are always negative, so any `PosInt` is greater.
+            (N::PosInt(_), N::NegInt(_)) => Some(Ordering::Greater),
+            (N::NegInt(_), N::PosInt(_)) => Some(Ordering::Less),
         }
     }
 }
@@ -143,11 +233,12 @@ impl Hash for N {
             N::PosInt(n) => n.hash(h),
             N::NegInt(n) => n.hash(h),
             N::Float(n) => {
-                if n == 0.0f64 {
-                    // There are 2 zero representations, +0 and -0, which
-                    // compare equal but have different bits. We use the +0 hash
-                    // for both so that hash(+0) == hash(-0).
-                    0.0f64.to_bits().hash(h);
+                // Floats which compare equal to an integer must hash the same as that integer.
+                // This also ensures that +0.0 and -0.0 hash the same as integer zero.
+                if let Some(n) = float_as_exact_u64(n) {
+                    n.hash(h);
+                } else if let Some(n) = float_as_exact_i64(n) {
+                    n.hash(h);
                 } else {
                     n.to_bits().hash(h);
                 }
@@ -242,7 +333,7 @@ impl Rem for N {
     fn rem(self, rhs: Self) -> Self::Output {
         match coerce(self, rhs) {
             CoerceResult::PosInt(a, b) => N::PosInt(a % b),
-            CoerceResult::NegInt(a, b) => N::NegInt(a % b),
+            CoerceResult::NegInt(a, b) => N::from(a % b),
             CoerceResult::Float(a, b) => N::from_finite_f64(a % b),
         }
     }
@@ -582,7 +673,92 @@ mod tests {
         );
         assert_op!(int!(4u64) % int!(2u64), int!(0u64), is_u64);
         assert_op!(int!(-4i64) % int!(3u64), int!(-1i64), is_i64);
+        assert_op!(int!(-4i64) % int!(-2i64), int!(0u64), is_u64);
         assert_op!(float!(4.0) % float!(2.0), int!(0), is_u64);
         assert_op!(float!(-4.0) % float!(3.0), int!(-1), is_i64);
+    }
+
+    #[test]
+    fn compare_mixed_int_and_float_exactly() {
+        let a = int!(u64::MAX - 1);
+        let b = float!(18_446_744_073_709_551_616.0);
+        let c = int!(u64::MAX);
+
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert!(a < c);
+        assert!(a < b);
+        assert!(c < b);
+        assert!(b > c);
+
+        let below_i64_min = float!(-9_223_372_036_854_775_808.0 - 2_048.0);
+        assert_ne!(below_i64_min, int!(i64::MIN));
+        assert!(int!(i64::MIN) > below_i64_min);
+
+        assert!(int!(-1i64) > float!(-1.5));
+        assert!(int!(-2i64) < float!(-1.5));
+        assert!(int!(-1i64) < float!(-0.5));
+        assert!(int!(0u64) > float!(-0.5));
+        assert!(int!(1u64) > float!(0.5));
+        assert!(int!(1u64) < float!(1.5));
+        assert!(int!(2u64) > float!(1.5));
+
+        assert_eq!(float!(1.0), int!(1u64));
+        assert_eq!(float!(-1.0), int!(-1i64));
+        assert_eq!(float!(-0.0), int!(0u64));
+
+        for (x, y) in [
+            (a, b),
+            (b, c),
+            (int!(i64::MIN), below_i64_min),
+            (int!(-1i64), float!(-1.5)),
+            (int!(1u64), float!(1.5)),
+        ] {
+            assert_eq!(x.partial_cmp(&y), y.partial_cmp(&x).map(Ordering::reverse));
+        }
+    }
+
+    #[test]
+    fn hash_matches_eq() {
+        struct FnvHasher(u64);
+
+        impl Hasher for FnvHasher {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+
+            fn write(&mut self, bytes: &[u8]) {
+                for &byte in bytes {
+                    self.0 ^= u64::from(byte);
+                    self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+
+        fn hash<T: Hash>(value: &T) -> u64 {
+            let mut hasher = FnvHasher(0xcbf2_9ce4_8422_2325);
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        assert_eq!(hash(&float!(1.0)), hash(&int!(1u64)));
+        assert_eq!(hash(&float!(-1.0)), hash(&int!(-1i64)));
+        assert_eq!(hash(&float!(-0.0)), hash(&int!(0u64)));
+
+        // Floats which aren't canonicalized to integers can still compare equal to them if
+        // constructed directly. Their hashes must match the integer hash.
+        let raw_float_pos = Number { n: N::Float(1.0) };
+        let raw_float_neg = Number { n: N::Float(-1.0) };
+        assert_eq!(raw_float_pos, int!(1u64));
+        assert_eq!(raw_float_neg, int!(-1i64));
+        assert_eq!(hash(&raw_float_pos), hash(&int!(1u64)));
+        assert_eq!(hash(&raw_float_neg), hash(&int!(-1i64)));
+
+        let a = int!(u64::MAX - 1);
+        let b = float!(18_446_744_073_709_551_616.0);
+        let c = int!(u64::MAX);
+        assert_ne!(hash(&a), hash(&b));
+        assert_ne!(hash(&b), hash(&c));
+        assert_ne!(hash(&a), hash(&c));
     }
 }
